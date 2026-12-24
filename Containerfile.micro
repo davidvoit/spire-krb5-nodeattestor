@@ -1,0 +1,118 @@
+ARG SPIRE_VERSION=1.17.0
+
+FROM registry.access.redhat.com/ubi10/go-toolset:1.27 AS go-builder
+
+USER 0
+RUN dnf install -y --setopt=install_weak_deps=False --nodocs krb5-devel && dnf clean all
+USER 1001
+
+COPY --chown=1001:0 go.mod go.sum ./
+RUN go mod download
+
+COPY --chown=1001:0 common/ ./common/
+COPY --chown=1001:0 server/ ./server/
+
+RUN CGO_ENABLED=1 GOOS=linux go build -o krb5-server-nodeattestor ./server/nodeattestor/krb5
+
+FROM ghcr.io/spiffe/spire-server:$SPIRE_VERSION AS spire
+
+FROM registry.access.redhat.com/ubi10-micro:latest AS base
+FROM registry.access.redhat.com/ubi10:latest AS rpm-builder
+
+RUN dnf install -y --setopt=install_weak_deps=False --nodocs binutils cpio 'dnf-command(download)' && \
+    dnf clean all
+
+COPY --from=base / /base
+
+RUN mkdir /tmp/rpms && cd /tmp/rpms && \
+    # krb5 and it's direct ldd dependencies + cacerts + crypto-policy
+    dnf download --releasever=10 \
+        krb5-libs \
+        libcom_err \
+        keyutils-libs \
+        openssl-libs \
+        zlib-ng-compat \
+        crypto-policies \
+        ca-certificates && \
+    # hack to find which files are actual added/changed in the installroot
+    touch /tmp/marker && sleep 1 && \
+    for pkg in *.rpm; do \
+        rpm2cpio "$pkg" | cpio -idmv -D /base \
+            "./usr/lib64/*.so*" \
+            "./lib64/*.so*" \
+            "./etc/crypto-policies/*" \
+            "./usr/share/crypto-policies/*" \
+            "./etc/krb5.conf*" \
+            "./etc/pki/tls/certs/*" 2>/dev/null || true; \
+        rpm --root=/base --dbpath=/usr/lib/sysimage/rpm -ivh --justdb --nodeps --noscripts "$pkg"; \
+    done && \
+    # libkrad is only used by krb5 server and co - not needed for a client
+    rm -f /base/usr/lib64/libkrad.so* /base/lib64/libkrad.so* && \
+    mkdir -p /base/etc/crypto-policies/back-ends && \
+    # As we just install the minimal necessary files without the userland scripts, we do the default symlink ourself
+    ln -sf /usr/share/crypto-policies/back-ends/DEFAULT/krb5.config /base/etc/crypto-policies/back-ends/krb5.config && \
+    ln -sf /usr/share/crypto-policies/back-ends/DEFAULT/opensslcnf.config /base/etc/crypto-policies/back-ends/opensslcnf.config && \
+    ldconfig -r /base && \
+    rm -f /base/usr/lib/sysimage/rpm/.rpm.lock \
+          /base/usr/lib/sysimage/rpm/*-shm \
+          /base/usr/lib/sysimage/rpm/*-wal && \
+    # We only care about changed files, files which stayed the same are ignored to avoid layer polution in the final image
+    mkdir /diff && cd /base && \
+    find . -cnewer /tmp/marker ! -type d -print0 | xargs -0 -I{} cp -a --parents "{}" /diff/ && \
+    # Set corret permission for the data volumne
+    mkdir -p /diff/opt/spire/data/server && \
+    chown -R 1001:0 /diff/opt/spire/data && \
+    chmod -R g+rwX /diff/opt/spire/data
+
+# We have installed ca-certificates more or less just for the rpmdb entry for the sbom generation
+# to be sure that we use the same actual version we install the rpm in the builder and copy the result in our micro image
+RUN dnf install -y --setopt=install_weak_deps=False --nodocs /tmp/rpms/ca-certificates-*.rpm && \
+    mkdir -p /diff/etc/pki/ca-trust/extracted/pem/ && cp /etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem /diff/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem
+COPY --from=spire /opt/spire/bin/spire-server /diff/opt/spire/bin/spire-server
+RUN strip --strip-unneeded /diff/opt/spire/bin/spire-server
+COPY --from=go-builder /opt/app-root/src/krb5-server-nodeattestor /diff/opt/spire/plugins/krb5-server-nodeattestor
+RUN strip --strip-unneeded /diff/opt/spire/plugins/krb5-server-nodeattestor
+
+COPY --chmod=0644 <<'EOF' /diff/opt/spire/conf/server/server.conf
+server {
+  trust_domain = "${TRUST_DOMAIN}"
+  data_dir = "/opt/spire/data/server"
+}
+
+plugins {
+  DataStore "sql" {
+    plugin_data {
+      database_type     = "sqlite3"
+      connection_string = "/opt/spire/data/server/datastore.sqlite3"
+    }
+  }
+
+  KeyManager "disk" {
+    plugin_data {
+      keys_path = "/opt/spire/data/server/keys.json"
+    }
+  }
+
+  NodeAttestor "krb5" {
+    plugin_cmd = "/opt/spire/plugins/krb5-server-nodeattestor"
+    plugin_data {
+      keytab_path = "${KRB5_KEYTAB_PATH}"
+    }
+  }
+}
+EOF
+
+FROM registry.access.redhat.com/ubi10-micro:latest
+
+COPY --from=rpm-builder /diff/ /
+USER 1001
+
+VOLUME /opt/spire/data
+
+EXPOSE 8081
+
+ENV KRB5_KEYTAB_PATH=/opt/spire/conf/server/krb5_nodeattestor_user.keytab
+
+ENTRYPOINT ["/opt/spire/bin/spire-server"]
+CMD ["run", "-config", "/opt/spire/conf/server/server.conf", "-expandEnv"]
+
