@@ -1,3 +1,5 @@
+ARG SPIRE_VERSION=1.17.0
+
 FROM registry.access.redhat.com/ubi9/go-toolset:1.27  AS builder
 
 USER 0
@@ -14,7 +16,7 @@ COPY --chown=1001:0 server/ ./server/
 
 RUN CGO_ENABLED=1 GOOS=linux go build -o krb5-server-nodeattestor ./server/nodeattestor/krb5
 
-FROM ghcr.io/spiffe/spire-server:1.16.1 AS spire
+FROM ghcr.io/spiffe/spire-server:$SPIRE_VERSION AS spire
 
 FROM registry.access.redhat.com/ubi9/ubi-minimal:latest
 
