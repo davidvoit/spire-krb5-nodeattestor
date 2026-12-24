@@ -39,7 +39,6 @@ RUN mkdir /tmp/rpms && cd /tmp/rpms && \
     for pkg in *.rpm; do \
         rpm2cpio "$pkg" | cpio -idmv -D /base \
             "./usr/lib64/*.so*" \
-            "./lib64/*.so*" \
             "./etc/crypto-policies/*" \
             "./usr/share/crypto-policies/*" \
             "./etc/krb5.conf*" \
@@ -47,7 +46,7 @@ RUN mkdir /tmp/rpms && cd /tmp/rpms && \
         rpm --root=/base --dbpath=/usr/lib/sysimage/rpm -ivh --justdb --nodeps --noscripts "$pkg"; \
     done && \
     # libkrad is only used by krb5 server and co - not needed for a client
-    rm -f /base/usr/lib64/libkrad.so* /base/lib64/libkrad.so* && \
+    rm -f /base/usr/lib64/libkrad.so* && \
     mkdir -p /base/etc/crypto-policies/back-ends && \
     # As we just install the minimal necessary files without the userland scripts, we do the default symlink ourself
     ln -sf /usr/share/crypto-policies/back-ends/DEFAULT/krb5.config /base/etc/crypto-policies/back-ends/krb5.config && \
