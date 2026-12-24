@@ -60,20 +60,20 @@ RUN mkdir /tmp/rpms && cd /tmp/rpms && \
     mkdir /diff && cd /base && \
     find . -cnewer /tmp/marker ! -type d -print0 | xargs -0 -I{} cp -a --parents "{}" /diff/ && \
     # Set corret permission for the data volumne
-    mkdir -p /diff/opt/spire/data/server && \
-    chown -R 1001:0 /diff/opt/spire/data && \
-    chmod -R g+rwX /diff/opt/spire/data
+    mkdir -p /spire/opt/spire/data/server && \
+    chown -R 1001:0 /spire/opt/spire/data && \
+    chmod -R g+rwX /spire/opt/spire/data
 
 # We have installed ca-certificates more or less just for the rpmdb entry for the sbom generation
 # to be sure that we use the same actual version we install the rpm in the builder and copy the result in our micro image
 RUN dnf install -y --setopt=install_weak_deps=False --nodocs /tmp/rpms/ca-certificates-*.rpm && \
     mkdir -p /diff/etc/pki/ca-trust/extracted/pem/ && cp /etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem /diff/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem
-COPY --from=spire /opt/spire/bin/spire-server /diff/opt/spire/bin/spire-server
-RUN strip --strip-unneeded /diff/opt/spire/bin/spire-server
+COPY --from=spire /opt/spire/bin/spire-server /spire/opt/spire/bin/spire-server
+RUN strip --strip-unneeded /spire/opt/spire/bin/spire-server
 COPY --from=go-builder /opt/app-root/src/krb5-server-nodeattestor /diff/opt/spire/plugins/krb5-server-nodeattestor
 RUN strip --strip-unneeded /diff/opt/spire/plugins/krb5-server-nodeattestor
 
-COPY --chmod=0644 <<'EOF' /diff/opt/spire/conf/server/server.conf
+COPY --chmod=0644 <<'EOF' /spire/opt/spire/conf/server/server.conf
 server {
   trust_domain = "${TRUST_DOMAIN}"
   data_dir = "/opt/spire/data/server"
@@ -104,7 +104,9 @@ EOF
 
 FROM registry.access.redhat.com/ubi10-micro:latest
 
+COPY --from=rpm-builder /spire/ /
 COPY --from=rpm-builder /diff/ /
+
 USER 1001
 
 VOLUME /opt/spire/data
